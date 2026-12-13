@@ -14,38 +14,59 @@ Análisis trimestral 2008–2024 con datos oficiales de Banco de México y el í
 
 | | |
 |---|---|
-| ![Correlación en niveles y en crecimiento](figures/02_correlacion_niveles_vs_crecimiento.png) | ![Crecimiento real de la vivienda y TIIE](figures/03_vivienda_real_vs_tiie.png) |
+| ![Correlación en niveles y en crecimiento anual](figures/02_correlacion_niveles_vs_crecimiento.png) | ![Crecimiento real de la vivienda y TIIE](figures/03_vivienda_real_vs_tiie.png) |
 
-Las conclusiones completas, con las limitaciones y lo que faltaría para explicar los precios (crédito hipotecario, costos de construcción, oferta), están al final de [`02_analisis.ipynb`](notebooks/02_analisis.ipynb).
+Las conclusiones completas, con las limitaciones y lo que faltaría para explicar los precios (crédito hipotecario, costos de construcción, oferta), están al final de [`analisis.ipynb`](notebooks/analisis.ipynb). El análisis usa 2008 T1 a 2024 T4; el pipeline sigue agregando trimestres.
+
+## Pipeline de datos
+
+```mermaid
+flowchart LR
+    A[API Banxico SIE<br/>INPC · PIB · TIIE 28] --> B
+    F[FRED<br/>precio de vivienda BIS] --> B
+    B[bronze<br/>respuesta tal como llegó] --> S[silver<br/>una fila por fecha, Parquet]
+    S --> G[gold<br/>tabla trimestral, DuckDB]
+    G --> Q{pruebas de calidad}
+    Q --> N[notebook de análisis]
+```
+
+[`pipeline/pipeline.py`](pipeline/pipeline.py) corre el día 5 de cada mes en [GitHub Actions](.github/workflows/actualizar-datos.yml) y hace commit de los datos nuevos.
+
+| Capa | Ruta | Qué guarda |
+|---|---|---|
+| bronze | `data/bronze/<fuente>/<clave>/<fecha>.<ext>` | Cada respuesta de la API sin tocar, con la fecha de descarga en el nombre. Nunca se edita, así que todo lo demás se puede reconstruir (`--sin-red`). |
+| silver | `data/silver/<serie>.parquet` | `fecha`, `valor`, `cargado`. Si una fecha llega en varias descargas gana la más reciente: así entran las revisiones de cifras. |
+| gold | `data/gold/indicadores_trimestrales.{csv,parquet}` | Una fila por trimestre con las 4 series. Se arma con SQL en DuckDB y solo incluye trimestres completos (3 meses de INPC, TIIE hasta el cierre). |
+
+- **Carga incremental:** cada serie se pide desde su último dato menos 400 días; el traslape recoge revisiones. Correr dos veces el mismo día no duplica nada.
+- **Calidad:** errores que detienen el pipeline (fechas duplicadas, valores fuera de rango, nulos o trimestres faltantes en gold) y avisos cuando una serie lleva más días de lo normal sin dato nuevo.
+- **Pruebas:** [`pipeline/test_pipeline.py`](pipeline/test_pipeline.py) simula las APIs y revisa el formato de números de Banxico, las revisiones, los trimestres incompletos y el cálculo incremental.
+- **Primera carga:** las exportaciones manuales del SIE del 05/07/2025 están en bronze como `*_exportacion.csv`; el pipeline las lee igual que las respuestas de la API.
 
 ## Datos
 
-| Archivo (`data/raw/`) | Serie | Fuente | Frecuencia |
+| Serie | Qué es | Fuente | Frecuencia |
 |---|---|---|---|
-| `precio_vivienda_bis.csv` | `QMXN628BIS`: Residential Property Prices for Mexico (nominal, 2010 = 100) | [FRED](https://fred.stlouisfed.org/series/QMXN628BIS), datos del BIS | Trimestral |
-| `inpc_banxico.csv` | `SP1`: INPC, índice general | [Banxico SIE](https://www.banxico.org.mx/SieInternet/) | Mensual |
-| `pib_banxico.csv` | `SR17575`: PIB a precios de 2018 (se usa la primera columna) | Banxico SIE | Trimestral |
-| `tasas_banxico.csv` | `SF43783`: TIIE a 28 días (se usa una de las 7 columnas) | Banxico SIE | Diaria |
-
-Exportados del SIE el 05/07/2025, sin modificar. Los CSV de Banxico tienen 18 líneas de metadatos, codificación `latin1` y `N/E` para valores faltantes.
-
-> Atribución que pide el BIS: *BIS Residential Property Price database*, fuentes nacionales, [bis.org/statistics/pp.htm](https://www.bis.org/statistics/pp.htm).
-
-## Método
-
-- [`01_limpieza.ipynb`](notebooks/01_limpieza.ipynb): lee las exportaciones crudas, pasa INPC y TIIE a promedio trimestral, une las cuatro series y valida (sin nulos, sin trimestres faltantes, rangos plausibles). Salida: `data/processed/indicadores_trimestrales.csv` (68 trimestres).
-- [`02_analisis.ipynb`](notebooks/02_analisis.ipynb): deflacta el precio con el INPC, compara correlaciones en niveles y en crecimiento anual, revisa rezagos de 0 a 8 trimestres y ajusta una regresión OLS con errores Newey-West.
+| `QMXN628BIS` | Residential Property Prices for Mexico (nominal, 2010 = 100) | [FRED](https://fred.stlouisfed.org/series/QMXN628BIS), datos del BIS | Trimestral |
+| `SP1` | INPC, índice general | [Banxico SIE](https://www.banxico.org.mx/SieAPIRest/) | Mensual |
+| `SR17575` | PIB a precios de 2018 | Banxico SIE | Trimestral |
+| `SF43783` | TIIE a 28 días | Banxico SIE | Diaria |
 
 La versión anterior de este análisis usaba la TIIE a 182 días, que solo existe desde 2011 (83 % de `N/E`). Se cambió a la TIIE a 28 días, cuyos `N/E` son solo fines de semana y festivos.
+
+> Atribución que pide el BIS: *BIS Residential Property Price database*, fuentes nacionales, [bis.org/statistics/pp.htm](https://www.bis.org/statistics/pp.htm).
 
 ## Cómo correrlo
 
 ```bash
 pip install -r requirements.txt
-jupyter nbconvert --to notebook --execute --inplace notebooks/01_limpieza.ipynb notebooks/02_analisis.ipynb
+python -m pytest pipeline -q
+python pipeline/pipeline.py              # descarga lo nuevo y reconstruye silver y gold
+python pipeline/pipeline.py --sin-red    # solo reconstruye desde bronze
+jupyter nbconvert --to notebook --execute --inplace notebooks/analisis.ipynb
 ```
 
-Las rutas son relativas a `notebooks/`. Las gráficas se escriben en `figures/`.
+Banxico pide un [token gratuito](https://www.banxico.org.mx/SieAPIRest/service/v1/token) en la variable `BANXICO_TOKEN` (en GitHub, como secreto del repo con ese nombre). Sin él, el pipeline actualiza solo FRED y avisa. FRED no pide clave.
 
 ---
 
