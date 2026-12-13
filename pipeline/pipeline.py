@@ -57,7 +57,8 @@ def extraer_fred(clave, desde):
 def guardar_bronze(fuente, clave, texto, ext, hoy):
     ruta = BRONZE / fuente / clave / f"{hoy:%Y-%m-%d}.{ext}"
     ruta.parent.mkdir(parents=True, exist_ok=True)
-    ruta.write_text(texto, encoding="utf-8")
+    if not ruta.exists():  # bronze no se sobrescribe: una segunda corrida el mismo día conserva la primera
+        ruta.write_text(texto, encoding="utf-8")
     return ruta
 
 
